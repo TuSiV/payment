@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -51,13 +51,31 @@ fn sanitize_file_name(value: &str) -> String {
         .collect::<String>()
 }
 
-fn format_decimal(value: f64) -> String {
-    let rounded = (value * 100.0).round() / 100.0;
-    format!("{rounded:.2}")
+// Parse exact minor units. Reject malformed thousands separators and sub-cent values.
+fn parse_cents(value: &str) -> Option<i128> {
+    let raw = value.trim();
+    let unsigned = raw.strip_prefix('-').or_else(|| raw.strip_prefix('+')).unwrap_or(raw);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, "0"));
+    if fraction.is_empty() || fraction.len() > 2 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    for (i, part) in whole.split(',').enumerate() {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit())
+            || (i == 0 && whole.contains(',') && part.len() > 3)
+            || (i > 0 && part.len() != 3)
+        {
+            return None;
+        }
+    }
+    let units = whole.replace(',', "").parse::<i128>().ok()?;
+    let cents = fraction.parse::<i128>().ok()? * if fraction.len() == 1 { 10 } else { 1 };
+    let total = units.checked_mul(100)?.checked_add(cents)?;
+    Some(if raw.starts_with('-') { -total } else { total })
 }
 
-fn parse_decimal(value: &str) -> f64 {
-    value.replace(',', "").trim().parse::<f64>().unwrap_or(0.0)
+fn format_cents(amount: i128) -> String {
+    let n = amount.unsigned_abs();
+    format!("{}{}.{:02}", if amount < 0 { "-" } else { "" }, n / 100, n % 100)
 }
 
 fn resolve_output_dir(rule: &GenerationRule, template_path: &str) -> Result<PathBuf, AppError> {
@@ -86,33 +104,51 @@ fn apply_template_string(template: &str, values: &HashMap<String, String>) -> St
 fn build_grouped_rows(
     rows: &[HashMap<String, String>],
     rule: &GenerationRule,
-) -> Vec<HashMap<String, String>> {
-    match rule.mode {
-        GenerationMode::Row => rows.to_vec(),
-        GenerationMode::Grouped => {
-            let mut grouped: HashMap<String, HashMap<String, String>> = HashMap::new();
-            for row in rows {
-                let key = rule
-                    .group_by_fields
-                    .iter()
-                    .map(|field| row.get(field).cloned().unwrap_or_default())
-                    .collect::<Vec<_>>()
-                    .join("||");
-                if let Some(entry) = grouped.get_mut(&key) {
-                    // 如果分组已存在，将当前行的值加到分组中
-                    for field in &rule.sum_fields {
-                        let current = parse_decimal(entry.get(field).map(String::as_str).unwrap_or("0"));
-                        let incoming = parse_decimal(row.get(field).map(String::as_str).unwrap_or("0"));
-                        entry.insert(field.clone(), format_decimal(current + incoming));
-                    }
-                } else {
-                    // 如果分组不存在，创建一个新的分组
-                    grouped.insert(key, row.clone());
-                }
-            }
-            grouped.into_values().collect()
+) -> Result<Vec<HashMap<String, String>>, AppError> {
+    if matches!(rule.mode, GenerationMode::Row) {
+        return Ok(rows.to_vec());
+    }
+    if rule.group_by_fields.is_empty() {
+        return Err(AppError::Message("分组生成必须指定分组字段".into()));
+    }
+    let mut fields = HashSet::new();
+    for field in rule.group_by_fields.iter().chain(&rule.sum_fields) {
+        if field.trim().is_empty() || !fields.insert(field) {
+            return Err(AppError::Message(format!("分组及汇总字段不能留空或重复：{field}")));
         }
     }
+
+    // Preserve first-seen order so preview and generation assign the same serials.
+    let mut indices = HashMap::new();
+    let mut groups: Vec<(HashMap<String, String>, Vec<i128>)> = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let line = index + 1;
+        let mut key = Vec::new();
+        for field in &rule.group_by_fields {
+            let value = row.get(field).filter(|v| !v.trim().is_empty()).ok_or_else(||
+                AppError::Message(format!("第 {line} 条数据的分组字段「{field}」缺失或为空"))
+            )?;
+            key.push(value.as_str());
+        }
+        let position = *indices.entry(key).or_insert_with(|| {
+            groups.push((row.clone(), vec![0; rule.sum_fields.len()]));
+            groups.len() - 1
+        });
+        for (field, total) in rule.sum_fields.iter().zip(&mut groups[position].1) {
+            let cents = row.get(field).and_then(|s| parse_cents(s)).ok_or_else(||
+                AppError::Message(format!("第 {line} 条数据的「{field}」金额缺失或格式无效，请填写最多两位小数的数字"))
+            )?;
+            *total = total.checked_add(cents).ok_or_else(||
+                AppError::Message(format!("第 {line} 条数据的「{field}」合计超出范围"))
+            )?;
+        }
+    }
+    Ok(groups.into_iter().map(|(mut row, totals)| {
+        for (field, amount) in rule.sum_fields.iter().zip(totals) {
+            row.insert(field.clone(), format_cents(amount));
+        }
+        row
+    }).collect())
 }
 
 fn missing_bindings(bindings: &[PlaceholderBinding]) -> Vec<String> {
@@ -384,7 +420,7 @@ pub fn preview_generation(
         Some(rows) if !rows.is_empty() => rows,
         _ => load_sheet_rows(file_path, &rule.sheet_name)?,
     };
-    let grouped = build_grouped_rows(&rows, rule);
+    let grouped = build_grouped_rows(&rows, rule)?;
     let missing = missing_bindings(bindings);
     let serial_number = rule.start_number as usize;
     let letter_number = expand_letter_number(&rule.letter_number_template, settings, &rule.date_value, serial_number);
@@ -427,7 +463,7 @@ pub fn generate_letters(
         Some(rows) if !rows.is_empty() => rows,
         _ => load_sheet_rows(file_path, &rule.sheet_name)?,
     };
-    let grouped = build_grouped_rows(&rows, rule);
+    let grouped = build_grouped_rows(&rows, rule)?;
     let output_dir = resolve_output_dir(rule, template_path)?;
     let mut failures = Vec::new();
     let mut docx_success_count = 0;
@@ -445,18 +481,19 @@ pub fn generate_letters(
         }
     }
 
+    let mut seen = HashSet::new();
+    let mut jobs = Vec::with_capacity(grouped.len());
     for (index, row) in grouped.iter().enumerate() {
         let serial_number = rule.start_number as usize + index;
         let letter_number = expand_letter_number(&rule.letter_number_template, settings, &rule.date_value, serial_number);
         let replacements =
             resolve_replacements(row, bindings, settings, &letter_number, &rule.date_value, serial_number);
         let file_name = apply_template_string(&rule.file_name_template, &replacements);
-        let target_docx = output_dir.join(if file_name.ends_with(".docx") {
-            file_name.clone()
-        } else {
-            format!("{file_name}.docx")
-        });
+        let target = plan_target(&output_dir, &file_name, rule.export_pdf, &mut seen)?;
+        jobs.push((target, replacements));
+    }
 
+    for (target_docx, replacements) in jobs {
         match render_docx(template_path, &target_docx, &replacements) {
             Ok(()) => {
                 docx_success_count += 1;
@@ -498,6 +535,66 @@ mod tests {
     use crate::models::{
         ConfigFieldDef, FieldVocabulary, ProfileDefaults, SystemVariableDef,
     };
+
+    #[test]
+    fn amounts_are_exact_and_invalid_input_is_rejected() {
+        assert_eq!(parse_cents(" -1,234.5 "), Some(-123450));
+        assert_eq!(format_cents(-1), "-0.01");
+        for invalid in ["", "￥1000", "1,00", "1.234", "NaN", "1e6", "0.", "1. 2"] {
+            assert_eq!(parse_cents(invalid), None);
+        }
+        assert_eq!(parse_cents(&i128::MAX.to_string()), None);
+    }
+
+    #[test]
+    fn grouped_rows_validate_every_row_and_preserve_order() {
+        let mut rule = GenerationRule {
+            mode: GenerationMode::Grouped,
+            sheet_name: String::new(),
+            group_by_fields: vec!["payer".into(), "bank".into()],
+            sum_fields: vec!["amount".into()],
+            start_number: 1,
+            letter_number_template: "X".into(),
+            file_name_template: "X".into(),
+            date_value: String::new(),
+            export_pdf: false,
+            output_dir: None,
+        };
+        let row = |payer: &str, bank: &str, amount: &str| HashMap::from([
+            (String::from("payer"), payer.to_owned()),
+            (String::from("bank"), bank.to_owned()),
+            (String::from("amount"), amount.to_owned()),
+        ]);
+        let rows = [row("A||B", "C", "0.10"), row("A", "B||C", "9"), row("A||B", "C", "0.20")];
+        let result = build_grouped_rows(&rows, &rule).unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0]["amount"], "0.30");
+        assert_eq!(result[1]["amount"], "9.00");
+        assert!(build_grouped_rows(&[row("A", "B", "invalid")], &rule).is_err());
+        assert!(build_grouped_rows(&[row("A", " ", "1")], &rule).is_err());
+        rule.group_by_fields = vec!["unknown".into()];
+        assert!(build_grouped_rows(&rows, &rule).is_err());
+        rule.group_by_fields.clear();
+        assert!(build_grouped_rows(&rows, &rule).is_err());
+        rule.mode = GenerationMode::Row;
+        assert_eq!(build_grouped_rows(&rows, &rule).unwrap(), rows.to_vec());
+    }
+
+    #[test]
+    fn output_rejects_duplicate_names_and_never_truncates_existing_files() {
+        let dir = std::env::temp_dir().join(format!("payment-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut seen = HashSet::new();
+        let target = plan_target(&dir, "A", true, &mut seen).unwrap();
+        assert!(plan_target(&dir, "a.DOCX", true, &mut seen).is_err());
+        std::fs::write(target.with_extension("pdf"), b"pdf").unwrap();
+        assert!(plan_target(&dir, "A", true, &mut HashSet::new()).is_err());
+        std::fs::write(&target, b"old").unwrap();
+        assert!(plan_target(&dir, "A", false, &mut HashSet::new()).is_err());
+        assert!(crate::template::write_new(&target, &mut &b"new"[..]).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"old".to_vec());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn sample_settings() -> AppSettings {
         AppSettings {
@@ -642,7 +739,47 @@ mod tests {
     }
 }
 
+fn plan_target(dir: &Path, name: &str, pdf: bool, seen: &mut HashSet<String>) -> Result<PathBuf, AppError> {
+    let name = name.trim();
+    let stem = if name.to_ascii_lowercase().ends_with(".docx") {
+        &name[..name.len() - 5]
+    } else {
+        name
+    };
+    if stem.trim_matches([' ', '.']).is_empty() {
+        return Err(AppError::Message("生成文件名为空，请检查模板和源数据".into()));
+    }
+    let target = dir.join(format!("{stem}.docx"));
+    if !seen.insert(stem.to_lowercase()) {
+        return Err(AppError::Message(format!("批次内文件名重复：{}，请在文件名中加入序号", target.display())));
+    }
+    if target.try_exists()? || (pdf && target.with_extension("pdf").try_exists()?) {
+        return Err(AppError::Message(format!("已存在同名 DOCX 或 PDF，请更改文件名或输出目录：{stem}")));
+    }
+    Ok(target)
+}
+
+// External converters may overwrite their output. Give them an empty, private directory.
 fn convert_to_pdf(resource_dir: &Path, target_docx: &Path, output_dir: &Path) -> Result<(), AppError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let stage = output_dir.join(format!(".pdf-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir(&stage)?;
+    let result = (|| -> Result<(), AppError> {
+        convert_in_dir(resource_dir, target_docx, &stage)?;
+        let pdf = target_docx.with_extension("pdf");
+        let source = stage.join(pdf.file_name().ok_or_else(|| AppError::Message("PDF 文件名无效".into()))?);
+        let mut file = std::fs::File::open(source)?;
+        if file.metadata()?.len() == 0 {
+            return Err(AppError::Message("PDF 转换结果为空".into()));
+        }
+        crate::template::write_new(&pdf, &mut file)
+    })();
+    let _ = std::fs::remove_dir_all(stage);
+    result
+}
+
+fn convert_in_dir(resource_dir: &Path, target_docx: &Path, output_dir: &Path) -> Result<(), AppError> {
     // 尝试使用 unoconv
     if let Ok(output) = Command::new("unoconv")
         .arg("-f")

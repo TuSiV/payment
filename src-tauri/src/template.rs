@@ -130,6 +130,15 @@ pub fn render_docx(
     }
 
     let buffer = writer.finish()?.into_inner();
-    std::fs::write(target_path, buffer)?;
+    write_new(target_path, &mut buffer.as_slice())
+}
+
+pub(crate) fn write_new(path: &Path, source: &mut impl Read) -> Result<(), AppError> {
+    let mut target = File::options().write(true).create_new(true).open(path)?;
+    if let Err(error) = std::io::copy(source, &mut target).and_then(|_| target.flush()) {
+        drop(target);
+        let _ = std::fs::remove_file(path);
+        return Err(error.into());
+    }
     Ok(())
 }
